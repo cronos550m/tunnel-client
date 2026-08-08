@@ -12,7 +12,9 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.uber.org/fx"
 
@@ -20,23 +22,42 @@ import (
 	tclog "github.com/openai/tunnel-client/pkg/log"
 )
 
+const (
+	stdioProcessStopTimeout     = 2 * time.Second
+	stdioProcessKillWaitTimeout = 500 * time.Millisecond
+)
+
 type stdioCommandTransport struct {
 	logger     *slog.Logger
 	lifecycle  fx.Lifecycle
 	shutdowner fx.Shutdowner
 
-	mu        sync.Mutex
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	transport *mcp.IOTransport
-	waitDone  chan error
-	signals   chan os.Signal
-	started   bool
-	stopping  bool
+	mu             sync.Mutex
+	commandArgs    []string
+	commandLabel   string
+	active         *stdioCommandProcess
+	connecting     bool
+	connectingDone chan struct{}
+	hookRegistered bool
+	signals        chan os.Signal
+	stopping       bool
+	newIOTransport func(io.ReadCloser, io.WriteCloser) mcp.Transport
 
-	commandLabel string
 	shutdownOnce sync.Once
+}
+
+type stdioCommandProcess struct {
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	stdout   io.ReadCloser
+	waitDone chan struct{}
+	conn     mcp.Connection
+
+	mu             sync.Mutex
+	expectedClose  bool
+	closeRequested bool
+	waitErr        error
+	waitComplete   bool
 }
 
 // StdioRuntimeInfo describes the active stdio MCP process details.
@@ -61,10 +82,13 @@ func newStdioCommandTransport(logger *slog.Logger, lifecycle fx.Lifecycle, shutd
 		logger:     logger,
 		lifecycle:  lifecycle,
 		shutdowner: shutdowner,
+		newIOTransport: func(reader io.ReadCloser, writer io.WriteCloser) mcp.Transport {
+			return &mcp.IOTransport{Reader: reader, Writer: writer}
+		},
 	}
 }
 
-func (t *stdioCommandTransport) Transport(cfg *config.MCPConfig) (*mcp.IOTransport, error) {
+func (t *stdioCommandTransport) Transport(cfg *config.MCPConfig) (mcp.Transport, error) {
 	if cfg == nil {
 		return nil, errors.New("mcpclient: mcp config is required for stdio transport")
 	}
@@ -75,14 +99,130 @@ func (t *stdioCommandTransport) Transport(cfg *config.MCPConfig) (*mcp.IOTranspo
 		return nil, errors.New("mcpclient: lifecycle is required for stdio transport")
 	}
 
+	commandLabel := strings.TrimSpace(cfg.Command)
+	if commandLabel == "" {
+		commandLabel = strings.Join(cfg.CommandArgs, " ")
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.transport != nil {
-		return t.transport, nil
+	if len(t.commandArgs) == 0 {
+		t.commandArgs = append([]string(nil), cfg.CommandArgs...)
+		t.commandLabel = commandLabel
+	} else if !sameStrings(t.commandArgs, cfg.CommandArgs) {
+		return nil, errors.New("mcpclient: stdio transport command cannot change after initialization")
+	}
+	if !t.hookRegistered {
+		t.lifecycle.Append(fx.Hook{
+			OnStart: t.start,
+			OnStop:  t.stop,
+		})
+		t.hookRegistered = true
 	}
 
-	cmd := exec.Command(cfg.CommandArgs[0], cfg.CommandArgs[1:]...)
+	return t, nil
+}
+
+func (t *stdioCommandTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	t.mu.Lock()
+	if len(t.commandArgs) == 0 {
+		t.mu.Unlock()
+		return nil, errors.New("mcpclient: stdio transport is not configured")
+	}
+	if t.stopping {
+		t.mu.Unlock()
+		return nil, errors.New("mcpclient: stdio transport is stopping")
+	}
+	if t.active != nil || t.connecting {
+		t.mu.Unlock()
+		return nil, errors.New("mcpclient: stdio transport connection already active")
+	}
+	commandArgs := append([]string(nil), t.commandArgs...)
+	commandLabel := t.commandLabel
+	t.connecting = true
+	connectingDone := make(chan struct{})
+	t.connectingDone = connectingDone
+	t.mu.Unlock()
+
+	proc, err := t.startProcess(ctx, commandArgs, commandLabel)
+	if err != nil {
+		t.finishConnecting(connectingDone)
+		return nil, err
+	}
+	go t.waitForExit(proc)
+
+	transport := t.buildIOTransport(
+		&stdioEOFReader{
+			reader: proc.stdout,
+			onEOF: func() {
+				t.requestShutdownForProcess(proc, "stdio MCP command stdout closed", io.EOF)
+			},
+		},
+		&stdioErrWriter{
+			writer: proc.stdin,
+			onError: func(err error) {
+				t.requestShutdownForProcess(proc, "stdio MCP command stdin write failed", err)
+			},
+		},
+	)
+	if transport == nil {
+		cleanupErr := t.closeProcess(proc, true)
+		t.finishConnecting(connectingDone)
+		return nil, errors.Join(errors.New("mcpclient: stdio IO transport is unavailable"), cleanupErr)
+	}
+	conn, err := transport.Connect(ctx)
+	if err != nil {
+		cleanupErr := t.closeProcess(proc, true)
+		t.finishConnecting(connectingDone)
+		return nil, errors.Join(err, cleanupErr)
+	}
+	proc.conn = conn
+
+	t.mu.Lock()
+	if t.stopping {
+		t.mu.Unlock()
+		cleanupErr := t.closeProcess(proc, true)
+		t.finishConnecting(connectingDone)
+		return nil, errors.Join(errors.New("mcpclient: stdio transport is stopping"), cleanupErr)
+	}
+	if t.active != nil {
+		t.mu.Unlock()
+		cleanupErr := t.closeProcess(proc, true)
+		t.finishConnecting(connectingDone)
+		return nil, errors.Join(errors.New("mcpclient: stdio transport connection already active"), cleanupErr)
+	}
+	if proc.isWaitComplete() {
+		t.mu.Unlock()
+		cleanupErr := t.closeProcess(proc, true)
+		t.finishConnecting(connectingDone)
+		return nil, errors.Join(errors.New("mcpclient: stdio command exited during connect"), proc.waitError(), cleanupErr)
+	}
+	t.active = proc
+	t.finishConnectingLocked(connectingDone)
+	t.mu.Unlock()
+
+	t.logInfo(ctx, "stdio MCP command started", slog.String("command", commandLabel), slog.Int("pid", proc.cmd.Process.Pid))
+	t.startSignalForwarding()
+	return &stdioCommandConnection{parent: t, proc: proc, base: conn}, nil
+}
+
+func (t *stdioCommandTransport) buildIOTransport(reader io.ReadCloser, writer io.WriteCloser) mcp.Transport {
+	t.mu.Lock()
+	builder := t.newIOTransport
+	t.mu.Unlock()
+	if builder == nil {
+		return nil
+	}
+	return builder(reader, writer)
+}
+
+func (t *stdioCommandTransport) startProcess(ctx context.Context, commandArgs []string, commandLabel string) (*stdioCommandProcess, error) {
+	cmd := exec.Command(commandArgs[0], commandArgs[1:]...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("mcpclient: stdio command stdin pipe: %w", err)
@@ -93,127 +233,139 @@ func (t *stdioCommandTransport) Transport(cfg *config.MCPConfig) (*mcp.IOTranspo
 		return nil, fmt.Errorf("mcpclient: stdio command stdout pipe: %w", err)
 	}
 	cmd.Stderr = os.Stderr
-
-	t.cmd = cmd
-	t.stdin = stdin
-	t.stdout = stdout
-	t.waitDone = make(chan error, 1)
-	t.commandLabel = strings.TrimSpace(cfg.Command)
-	if t.commandLabel == "" {
-		t.commandLabel = strings.Join(cfg.CommandArgs, " ")
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("mcpclient: start stdio command: %w", err)
 	}
-
-	reader := &stdioEOFReader{
-		reader: stdout,
-		onEOF: func() {
-			t.requestShutdown("stdio MCP command stdout closed", io.EOF)
-		},
-	}
-	writer := &stdioErrWriter{
-		writer: stdin,
-		onError: func(err error) {
-			t.requestShutdown("stdio MCP command stdin write failed", err)
-		},
-	}
-	t.transport = &mcp.IOTransport{
-		Reader: reader,
-		Writer: writer,
-	}
-
-	t.lifecycle.Append(fx.Hook{
-		OnStart: t.start,
-		OnStop:  t.stop,
-	})
-
-	return t.transport, nil
+	return &stdioCommandProcess{cmd: cmd, stdin: stdin, stdout: stdout, waitDone: make(chan struct{})}, nil
 }
 
-func (t *stdioCommandTransport) start(ctx context.Context) error {
-	t.mu.Lock()
-	cmd := t.cmd
-	if cmd == nil || t.started {
-		t.mu.Unlock()
-		return nil
-	}
-	t.started = true
-	t.mu.Unlock()
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("mcpclient: start stdio command: %w", err)
-	}
-
-	t.logInfo(ctx, "stdio MCP command started", slog.String("command", t.commandLabel))
+func (t *stdioCommandTransport) start(context.Context) error {
 	t.startSignalForwarding()
-
-	go t.waitForExit()
 	return nil
 }
 
-func (t *stdioCommandTransport) stop(ctx context.Context) error {
-	t.stopSignalForwarding()
-
+func (t *stdioCommandTransport) stop(ctx context.Context) (err error) {
 	t.mu.Lock()
-	cmd := t.cmd
-	waitDone := t.waitDone
-	stdin := t.stdin
-	started := t.started
-	if started {
-		t.stopping = true
-	}
-	t.mu.Unlock()
-
-	if cmd == nil || !started {
+	if t.stopping {
+		active := t.active
+		connectingDone := t.connectingDone
+		t.mu.Unlock()
+		defer t.stopSignalForwarding()
+		if connectingDone != nil {
+			if err := waitForConnectDone(ctx, connectingDone); err != nil {
+				return err
+			}
+			active = t.currentActive()
+		}
+		if active != nil {
+			return t.closeProcessWithContext(ctx, active, true)
+		}
 		return nil
 	}
+	t.stopping = true
+	active := t.active
+	connectingDone := t.connectingDone
+	t.mu.Unlock()
+	defer t.stopSignalForwarding()
 
-	if stdin != nil {
-		_ = stdin.Close()
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+	if connectingDone != nil {
+		if err := waitForConnectDone(ctx, connectingDone); err != nil {
+			return err
+		}
+		active = t.currentActive()
 	}
 
-	if waitDone == nil {
+	if active != nil {
+		return t.closeProcessWithContext(ctx, active, true)
+	}
+
+	return nil
+}
+
+func (t *stdioCommandTransport) finishConnecting(connectingDone chan struct{}) {
+	t.mu.Lock()
+	t.finishConnectingLocked(connectingDone)
+	t.mu.Unlock()
+}
+
+func (t *stdioCommandTransport) finishConnectingLocked(connectingDone chan struct{}) {
+	if t.connectingDone == connectingDone {
+		t.connecting = false
+		t.connectingDone = nil
+		close(connectingDone)
+	}
+}
+
+func waitForConnectDone(ctx context.Context, done <-chan struct{}) error {
+	if done == nil {
 		return nil
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-waitDone:
+	case <-done:
 		return nil
 	}
 }
 
-func (t *stdioCommandTransport) waitForExit() {
+func (t *stdioCommandTransport) currentActive() *stdioCommandProcess {
 	t.mu.Lock()
-	cmd := t.cmd
-	waitDone := t.waitDone
-	t.mu.Unlock()
-	if cmd == nil || waitDone == nil {
+	defer t.mu.Unlock()
+	return t.active
+}
+
+func (t *stdioCommandTransport) waitForProcessStop(ctx context.Context, proc *stdioCommandProcess) error {
+	if proc == nil || proc.waitDone == nil {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-proc.waitDone:
+		return proc.waitError()
+	}
+}
+
+func (t *stdioCommandTransport) waitForExit(proc *stdioCommandProcess) {
+	if proc == nil || proc.cmd == nil || proc.waitDone == nil {
 		return
 	}
 
-	err := cmd.Wait()
-	stopping := t.isStopping()
-	if err != nil {
+	err := proc.cmd.Wait()
+	expected := proc.isExpectedClose()
+	if err != nil && expected {
+		t.logInfo(context.Background(), "stdio MCP command exited after expected close", slog.String("command", t.commandLabel), slog.String("error", err.Error()))
+	} else if err != nil {
 		t.logWarn(context.Background(), "stdio MCP command exited", slog.String("command", t.commandLabel), slog.String("error", err.Error()))
 	} else {
 		t.logInfo(context.Background(), "stdio MCP command exited", slog.String("command", t.commandLabel))
 	}
-	if !stopping {
+	if !expected && t.isActiveProcess(proc) && !t.isStopping() {
 		t.requestShutdown("stdio MCP command exited", err)
 	}
-
-	select {
-	case waitDone <- err:
-	default:
-	}
+	proc.markWaitComplete(err)
+	t.clearActive(proc)
 }
 
 func (t *stdioCommandTransport) isStopping() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.stopping
+}
+
+func (t *stdioCommandTransport) isActiveProcess(proc *stdioCommandProcess) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active == proc
+}
+
+func (t *stdioCommandTransport) requestShutdownForProcess(proc *stdioCommandProcess, reason string, cause error) {
+	if proc == nil || proc.isExpectedClose() || !t.isActiveProcess(proc) || t.isStopping() {
+		return
+	}
+	t.requestShutdown(reason, cause)
 }
 
 func (t *stdioCommandTransport) requestShutdown(reason string, cause error) {
@@ -238,8 +390,7 @@ func (t *stdioCommandTransport) requestShutdown(reason string, cause error) {
 
 func (t *stdioCommandTransport) startSignalForwarding() {
 	t.mu.Lock()
-	cmd := t.cmd
-	if cmd == nil || cmd.Process == nil || t.signals != nil {
+	if t.signals != nil {
 		t.mu.Unlock()
 		return
 	}
@@ -250,10 +401,17 @@ func (t *stdioCommandTransport) startSignalForwarding() {
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		for sig := range signals {
-			if cmd.Process == nil {
+			t.mu.Lock()
+			proc := t.active
+			var osProc *os.Process
+			if proc != nil && proc.cmd != nil {
+				osProc = proc.cmd.Process
+			}
+			t.mu.Unlock()
+			if osProc == nil {
 				continue
 			}
-			_ = cmd.Process.Signal(sig)
+			_ = osProc.Signal(sig)
 		}
 	}()
 }
@@ -274,16 +432,73 @@ func (t *stdioCommandTransport) StdioRuntimeInfo() StdioRuntimeInfo {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	info := StdioRuntimeInfo{
-		Command: t.commandLabel,
+	info := StdioRuntimeInfo{Command: t.commandLabel}
+	if info.Command == "" && len(t.commandArgs) > 0 {
+		info.Command = strings.Join(t.commandArgs, " ")
 	}
-	if info.Command == "" && t.cmd != nil {
-		info.Command = strings.Join(t.cmd.Args, " ")
-	}
-	if t.cmd != nil && t.cmd.Process != nil {
-		info.PID = t.cmd.Process.Pid
+	if t.active != nil && t.active.cmd != nil && t.active.cmd.Process != nil && !t.active.isWaitComplete() {
+		info.PID = t.active.cmd.Process.Pid
 	}
 	return info
+}
+
+func (t *stdioCommandTransport) clearActive(proc *stdioCommandProcess) {
+	t.mu.Lock()
+	if t.active == proc {
+		t.active = nil
+	}
+	t.mu.Unlock()
+}
+
+func (t *stdioCommandTransport) closeProcess(proc *stdioCommandProcess, expected bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), stdioProcessStopTimeout)
+	defer cancel()
+	return t.closeProcessWithContext(ctx, proc, expected)
+}
+
+func (t *stdioCommandTransport) closeProcessWithContext(ctx context.Context, proc *stdioCommandProcess, expected bool) error {
+	if proc == nil {
+		return nil
+	}
+	t.requestProcessStop(proc, expected)
+	defer t.clearActive(proc)
+
+	waitErr := t.waitForProcessStop(ctx, proc)
+	if waitErr == nil {
+		return nil
+	}
+	if errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded) {
+		if proc.cmd != nil && proc.cmd.Process != nil {
+			_ = proc.cmd.Process.Kill()
+		}
+		killCtx, cancel := context.WithTimeout(context.Background(), stdioProcessKillWaitTimeout)
+		defer cancel()
+		return errors.Join(waitErr, t.waitForProcessStop(killCtx, proc))
+	}
+	if expected {
+		return nil
+	}
+	return waitErr
+}
+
+func (t *stdioCommandTransport) requestProcessStop(proc *stdioCommandProcess, expected bool) {
+	if proc == nil {
+		return
+	}
+	if expected {
+		proc.markExpectedClose()
+	}
+	if !proc.markCloseRequested() {
+		return
+	}
+	if proc.conn != nil {
+		_ = proc.conn.Close()
+	} else if proc.stdin != nil {
+		_ = proc.stdin.Close()
+	}
+	if proc.cmd != nil && proc.cmd.Process != nil {
+		_ = proc.cmd.Process.Signal(syscall.SIGTERM)
+	}
 }
 
 func (t *stdioCommandTransport) logInfo(ctx context.Context, msg string, attrs ...any) {
@@ -298,6 +513,104 @@ func (t *stdioCommandTransport) logWarn(ctx context.Context, msg string, attrs .
 		return
 	}
 	t.logger.WarnContext(ctx, msg, attrs...)
+}
+
+type stdioCommandConnection struct {
+	parent *stdioCommandTransport
+	proc   *stdioCommandProcess
+	base   mcp.Connection
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (c *stdioCommandConnection) Read(ctx context.Context) (jsonrpc.Message, error) {
+	if c == nil || c.base == nil {
+		return nil, nil
+	}
+	return c.base.Read(ctx)
+}
+
+func (c *stdioCommandConnection) Write(ctx context.Context, msg jsonrpc.Message) error {
+	if c == nil || c.base == nil {
+		return nil
+	}
+	return c.base.Write(ctx, msg)
+}
+
+func (c *stdioCommandConnection) Close() error {
+	if c == nil || c.parent == nil || c.proc == nil {
+		return nil
+	}
+	c.closeOnce.Do(func() {
+		c.closeErr = c.parent.closeProcess(c.proc, true)
+	})
+	return c.closeErr
+}
+
+func (c *stdioCommandConnection) SessionID() string {
+	if c == nil || c.base == nil {
+		return ""
+	}
+	return c.base.SessionID()
+}
+
+func (p *stdioCommandProcess) markExpectedClose() {
+	p.mu.Lock()
+	p.expectedClose = true
+	p.mu.Unlock()
+}
+
+func (p *stdioCommandProcess) isExpectedClose() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.expectedClose
+}
+
+func (p *stdioCommandProcess) markCloseRequested() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closeRequested {
+		return false
+	}
+	p.closeRequested = true
+	return true
+}
+
+func (p *stdioCommandProcess) markWaitComplete(err error) {
+	p.mu.Lock()
+	if p.waitComplete {
+		p.mu.Unlock()
+		return
+	}
+	p.waitErr = err
+	p.waitComplete = true
+	close(p.waitDone)
+	p.mu.Unlock()
+}
+
+func (p *stdioCommandProcess) isWaitComplete() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waitComplete
+}
+
+func (p *stdioCommandProcess) waitError() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waitErr
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 type stdioEOFReader struct {

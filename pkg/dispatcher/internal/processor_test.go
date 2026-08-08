@@ -1,6 +1,7 @@
 package dispatcherinternal
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"go.uber.org/fx"
 
 	"github.com/openai/tunnel-client/pkg/config"
 	"github.com/openai/tunnel-client/pkg/controlplane"
@@ -30,6 +33,7 @@ import (
 	"github.com/openai/tunnel-client/pkg/harpoon/hostbus"
 	tclog "github.com/openai/tunnel-client/pkg/log"
 	"github.com/openai/tunnel-client/pkg/mcpclient"
+	"github.com/openai/tunnel-client/pkg/tlsconfig"
 	"github.com/openai/tunnel-client/pkg/tunnelctx"
 	"github.com/openai/tunnel-client/pkg/types"
 )
@@ -2952,6 +2956,98 @@ func TestProcessorForwardResponsesStopsWhenConnectionTTLReached(t *testing.T) {
 	}
 }
 
+func TestProcessorConnectionMaxTTLRecyclesStdioSharedTransport(t *testing.T) {
+	t.Setenv("GO_WANT_DISPATCHER_STDIO_HELPER_PROCESS", "1")
+	t.Setenv("TEST_DISPATCHER_STDIO_HELPER_MODE", "ttl")
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	commandArgs := dispatcherStdioHelperCommandArgs()
+	factory, runtimeInfo, app := newTestStdioTransportFactory(t, logger, commandArgs)
+
+	baseTransport, err := factory.Build(config.MCPChannelBinding{
+		Channel:       types.DefaultChannel,
+		TransportKind: config.MCPTransportStdio,
+		Command:       strings.Join(commandArgs, " "),
+		CommandArgs:   commandArgs,
+	})
+	require.NoError(t, err)
+	forwardingTransport := mcpclient.NewSerializedForwardingTransport(
+		mcpclient.NewForwardingTransport(baseTransport),
+	)
+	require.NotNil(t, forwardingTransport)
+
+	responder := newRecordingResponder()
+	meterProvider := newTestMeterProvider(t)
+	processor, err := NewProcessor(processorParams{
+		Logger:          logger,
+		ChannelBindings: newTestChannelBindings(forwardingTransport),
+		TunnelResponder: responder,
+		MCPConfig:       newTestMCPConfig(t, 75*time.Millisecond),
+		OAuthHTTPClient: &http.Client{},
+		ControlPlaneCfg: newTestControlPlaneConfig(t),
+		MeterProvider:   meterProvider,
+	})
+	require.NoError(t, err)
+
+	ttlID, err := jsonrpc.MakeID("stdio-ttl-hang")
+	require.NoError(t, err)
+	ttlCmd := &fakePolledCommand{
+		id:         types.RequestID("stdio-ttl-hang-request"),
+		message:    &jsonrpc.Request{ID: ttlID, Method: "ttl_hang"},
+		enqueuedAt: time.Now(),
+		polledAt:   time.Now(),
+		shardToken: "shard-stdio-ttl-hang",
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- processor.Process(context.Background(), ttlCmd)
+	}()
+
+	firstPID := waitForStdioPID(t, runtimeInfo)
+	require.NoError(t, waitForResult(t, firstDone, "first dispatcher TTL command"))
+	require.Contains(t, logs.String(), "MCP connection TTL reached; stopping response forwarding")
+	require.Eventually(t, func() bool {
+		info, ok := runtimeInfo.StdioRuntimeInfo(types.DefaultChannel)
+		return !ok || info.PID == 0
+	}, 2*time.Second, 10*time.Millisecond)
+	assertNoFxShutdown(t, app)
+
+	select {
+	case resp := <-responder.responses:
+		t.Fatalf("unexpected response posted during TTL recycle: %+v", resp)
+	default:
+	}
+
+	secondID, err := jsonrpc.MakeID("stdio-ttl-after")
+	require.NoError(t, err)
+	secondCmd := &fakePolledCommand{
+		id:         types.RequestID("stdio-ttl-after-request"),
+		message:    &jsonrpc.Request{ID: secondID, Method: "ping"},
+		enqueuedAt: time.Now(),
+		polledAt:   time.Now(),
+		shardToken: "shard-stdio-ttl-after",
+	}
+
+	require.NoError(t, processor.Process(context.Background(), secondCmd))
+	got := responder.waitForResponse(t)
+	require.Equal(t, secondCmd.id, got.requestID)
+	require.Equal(t, types.ResponseTypeJSONRPCResponse, got.response.Type())
+	require.Equal(t, http.StatusOK, got.response.ResponseCode())
+
+	rpcResp := decodeJSONRPCResponse(t, got.response.Payload())
+	require.Equal(t, secondID, rpcResp.ID)
+	require.Nil(t, rpcResp.Error)
+	var result struct {
+		PID int `json:"pid"`
+	}
+	require.NoError(t, json.Unmarshal(rpcResp.Result, &result))
+	require.Greater(t, result.PID, 0)
+	require.NotEqual(t, firstPID, result.PID, "shared transport must not reuse the stdio process closed by TTL")
+	assertNoFxShutdown(t, app)
+}
+
 func TestProcessorErrorResponsePostFailureIsReturned(t *testing.T) {
 	t.Parallel()
 
@@ -3813,6 +3909,76 @@ func waitForResult(t *testing.T, result <-chan error, description string) error 
 	}
 }
 
+func newTestStdioTransportFactory(t *testing.T, logger *slog.Logger, commandArgs []string) (*mcpclient.ChannelTransportFactory, mcpclient.ChannelStdioRuntimeInfoProvider, *fx.App) {
+	t.Helper()
+
+	meterProvider := sdkmetric.NewMeterProvider()
+	t.Cleanup(func() {
+		_ = meterProvider.Shutdown(context.Background())
+	})
+
+	cfg := &config.MCPConfig{
+		TransportKind:         config.MCPTransportStdio,
+		Command:               strings.Join(commandArgs, " "),
+		CommandArgs:           commandArgs,
+		ConnectionMaxTTL:      time.Second,
+		MaxConcurrentRequests: 1,
+	}
+
+	var factory *mcpclient.ChannelTransportFactory
+	var runtimeInfo mcpclient.ChannelStdioRuntimeInfoProvider
+	app := fx.New(
+		fx.NopLogger,
+		mcpclient.Module,
+		fx.Supply(
+			cfg,
+			&config.LoggingConfig{},
+			logger,
+			meterProvider,
+			&tlsconfig.Bundle{},
+		),
+		fx.Populate(&factory, &runtimeInfo),
+	)
+	require.NoError(t, app.Err())
+
+	startCtx, cancelStart := context.WithTimeout(context.Background(), time.Second)
+	defer cancelStart()
+	require.NoError(t, app.Start(startCtx))
+	t.Cleanup(func() {
+		stopCtx, cancelStop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelStop()
+		require.NoError(t, app.Stop(stopCtx))
+	})
+
+	require.NotNil(t, factory)
+	require.NotNil(t, runtimeInfo)
+	return factory, runtimeInfo, app
+}
+
+func waitForStdioPID(t *testing.T, provider mcpclient.ChannelStdioRuntimeInfoProvider) int {
+	t.Helper()
+
+	var pid int
+	require.Eventually(t, func() bool {
+		info, ok := provider.StdioRuntimeInfo(types.DefaultChannel)
+		if !ok || info.PID <= 0 {
+			return false
+		}
+		pid = info.PID
+		return true
+	}, 2*time.Second, 10*time.Millisecond)
+	return pid
+}
+
+func assertNoFxShutdown(t *testing.T, app *fx.App) {
+	t.Helper()
+	select {
+	case signal := <-app.Wait():
+		t.Fatalf("unexpected Fx shutdown signal: %+v", signal)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
 type countingForwardingTransport struct {
 	conn  mcpclient.ForwardingConnection
 	calls atomic.Int32
@@ -4132,4 +4298,45 @@ type countingResponder struct {
 func (r *countingResponder) PostResponse(context.Context, types.RequestID, *types.TunnelResponse) (types.TunnelServiceRequestID, error) {
 	r.calls.Add(1)
 	return "", r.err
+}
+
+func dispatcherStdioHelperCommandArgs() []string {
+	return []string{os.Args[0], "-test.run=TestProcessorStdioTTLHelperProcess"}
+}
+
+func TestProcessorStdioTTLHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_DISPATCHER_STDIO_HELPER_PROCESS") != "1" {
+		return
+	}
+	if os.Getenv("TEST_DISPATCHER_STDIO_HELPER_MODE") != "ttl" {
+		os.Exit(2)
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil || len(req.ID) == 0 {
+			continue
+		}
+		if req.Method == "ttl_hang" {
+			continue
+		}
+
+		resp := struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Result  json.RawMessage `json:"result"`
+		}{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  json.RawMessage(fmt.Sprintf(`{"pid":%d}`, os.Getpid())),
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(resp); err != nil {
+			os.Exit(3)
+		}
+	}
+	os.Exit(0)
 }
